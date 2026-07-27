@@ -34,6 +34,7 @@ def parse_args(no_conversion, no_update):
 
     parser = argparse.ArgumentParser(description='Tools for working with maps from the OS Maps app.')
     parser.add_argument('-verbose', action='store_true', help='run in verbose mode')
+    parser.add_argument('-y', '--yes', '--non-interactive', action='store_true', help='assume yes to all prompts and run non-interactively')
     subparsers = parser.add_subparsers(required=True, dest='command', metavar='command')
 
     extract_parser = subparsers.add_parser('extract', help='Extract maps from map_data.db and customOfflineMaps.db files')
@@ -54,7 +55,7 @@ def parse_args(no_conversion, no_update):
     if not no_update:
         update_parser = subparsers.add_parser('update')
         update_parser.add_argument('file', help='path to MBTiles file')
-        update_parser.add_argument('-container', type=str, default='2023-06', help='update container (default: \'%(default)s)\'')
+        update_parser.add_argument('-container', type=str, default='2023-06', help='update container (default: \'%(default)s\')')
         update_parser.add_argument('-delay', type=float, default=1.0, help='seconds delay between tile-server requests (default: %(default)s)')
 
     return parser.parse_args()
@@ -312,5 +313,5 @@ if __name__ == '__main__':
     elif ARGS.command == 'dedupe':
         dedupe(ARGS.file1, ARGS.file2, ARGS.verbose)
     elif ARGS.command == 'update':
-        if input('This scrapes tiles from OS Servers, which is antisocial, slow, and probably prohibited. Are you sure you want to continue? (Y/N): ').strip().upper() == 'Y':
+        if ARGS.y or input('This scrapes tiles from OS Servers, which is antisocial, slow, and probably prohibited. Are you sure you want to continue? (Y/N): ').strip().upper() == 'Y':
             update(ARGS.file, ARGS.delay, ARGS.container, ARGS.verbose)
