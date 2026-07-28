@@ -7,11 +7,12 @@ Python tools for extracting and converting maps from the OS Maps app.
 # Imports
 import argparse
 import io
-import json
 import math
 import sqlite3
 import time
 import zlib
+
+from PIL import UnidentifiedImageError
 
 try:
     from PIL import Image
@@ -102,8 +103,7 @@ def extract(tiledb, infodb, rois, zoom, verbose):
 
     for r_id, region in regions.items():
         # Only process regions specified
-        if rois:
-            if not region['FNAME'] in rois: continue
+        if rois and not region["FNAME"] in rois: continue
 
         # Setup DB
         if verbose: print(f'Creating outfile \'{region["FNAME"]}.mbtiles\': ', end='', flush=True)
@@ -200,7 +200,10 @@ def convert(file, quality, verbose):
             'SELECT zoom_level, tile_column, tile_row, tile_data FROM tiles'
         ):
         webp = io.BytesIO()
-        Image.open(io.BytesIO(png)).save(webp, format='webp', method=6, quality=quality)
+        try:
+            Image.open(io.BytesIO(png)).save(webp, format='webp', method=6, quality=quality)
+        except UnidentifiedImageError as e:
+            print(f'Error converting tile: {z}, {x}, {y}')
         out_cur.execute('INSERT INTO tiles VALUES (?, ?, ?, ?)', [z, x, y, webp.getvalue()])
     if verbose: print('Done')
 
