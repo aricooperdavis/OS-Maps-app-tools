@@ -6,6 +6,7 @@ Python tools for extracting and converting maps from the OS Maps app.
 
 # Imports
 import argparse
+from contextlib import closing
 import io
 import math
 import sqlite3
@@ -54,7 +55,7 @@ def parse_args(no_conversion, no_update):
     dedupe_parser.add_argument('file2', help='path to MBTile to compare against')
 
     if not no_update:
-        update_parser = subparsers.add_parser('update')
+        update_parser = subparsers.add_parser('update', description='Repeat the same update to resume an interrupted download. Completed tiles are skipped.')
         update_parser.add_argument('file', help='path to MBTiles file')
         update_parser.add_argument('-container', type=str, default='2023-06', help='update container (default: \'%(default)s\')')
         update_parser.add_argument('-delay', type=float, default=1.0, help='seconds delay between tile-server requests (default: %(default)s)')
@@ -259,51 +260,66 @@ def dedupe(file1, file2, verbose):
 
     return True
 
-def update(file, delay, container, verbose):
+def _prepare_update(in_db, out_db, container):
     """
-    Update an MBTiles map from OS servers.
+    Initialise the output or check that it belongs to the same map.
     """
-    # Load/create DBs
-    if verbose: print(f'Loading MBTiles file \'{file}\': ', end='', flush=True)
-    in_db = sqlite3.connect(file)
-    in_cur = in_db.cursor()
-    if verbose: print('Done')
-    if verbose: print(f'Creating outfile \'{file[:-8]}_{container}.mbtiles\': ', end='', flush=True)
-    out_db = sqlite3.connect(f'{file[:-8]}_{container}.mbtiles')
-    out_cur = out_db.cursor()
-    if verbose: print('Done')
-
-    # Prepare output DB
-    if verbose: print('Preparing MBTiles structure: ', end='', flush=True)
-    out_cur.execute('PRAGMA application_id = 1297105496')
-    out_cur.execute('CREATE TABLE metadata (name text, value text)')
-    for [name, value] in in_cur.execute('SELECT name, value FROM metadata'):
+    metadata = []
+    for name, value in in_db.execute('SELECT name, value FROM metadata'):
         if name == 'name':
             value = value[:-7]+container.replace('-','/')
         if name == 'format':
             value = 'png'
-        out_cur.execute('INSERT INTO metadata VALUES (?, ?)', [name, value])
-    out_cur.execute('''CREATE TABLE tiles (
-        zoom_level integer,
-        tile_column integer,
-        tile_row integer,
-        tile_data blob
-    )''')
-    if verbose: print('Done')
+        metadata.append((name, value))
 
-    # Update tiles from OS Servers
-    if verbose: print('Updating tiles from OS Servers (be patient!): ', end='', flush=True)
-    for [z, x, y] in in_cur.execute('SELECT zoom_level, tile_column, tile_row FROM tiles'):
-        if not out_cur.execute('SELECT count(*) FROM tiles WHERE zoom_level == ? AND tile_column == ? AND tile_row == ?', [z, x, y]).fetchone()[0]:
+    # Include the schema in the transaction, even before the first INSERT.
+    with out_db:
+        out_db.execute('BEGIN')
+        out_db.execute('PRAGMA application_id = 1297105496')
+        out_db.execute('CREATE TABLE IF NOT EXISTS metadata (name text, value text)')
+        out_db.execute('''CREATE TABLE IF NOT EXISTS tiles (
+            zoom_level integer,
+            tile_column integer,
+            tile_row integer,
+            tile_data blob
+        )''')
+        existing = out_db.execute('SELECT name, value FROM metadata').fetchall()
+        if existing or out_db.execute('SELECT 1 FROM tiles LIMIT 1').fetchone():
+            if dict(existing) != dict(metadata):
+                raise ValueError('Existing output metadata does not match this update')
+        else:
+            # An interrupted older version can leave an empty metadata table.
+            out_db.executemany('INSERT INTO metadata VALUES (?, ?)', metadata)
+        out_db.execute('''CREATE UNIQUE INDEX IF NOT EXISTS tile_index
+            ON tiles (zoom_level, tile_column, tile_row)''')
+
+def update(file, delay, container, verbose):
+    """
+    Update an MBTiles map from OS servers, resuming any previous progress.
+    """
+    output = f'{file[:-8]}_{container}.mbtiles'
+    if verbose: print(f'Loading MBTiles file \'{file}\' and output \'{output}\': ', end='', flush=True)
+    with closing(sqlite3.connect(file)) as in_db, closing(sqlite3.connect(output)) as out_db:
+        if verbose: print('Done')
+        if verbose: print('Preparing MBTiles structure: ', end='', flush=True)
+        _prepare_update(in_db, out_db, container)
+        if verbose: print('Done')
+
+        if verbose: print('Updating tiles from OS Servers (be patient!): ', end='', flush=True)
+        for z, x, y in in_db.execute('SELECT zoom_level, tile_column, tile_row FROM tiles'):
+            if out_db.execute('''SELECT 1 FROM tiles
+                    WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?''', (z, x, y)).fetchone():
+                continue
             time.sleep(delay) # No DOSing OS please!
-            _r = requests.get(f'https://tiles.leisure.maps.osinfra.net/{container}/1_25k/{z}/{x}/{flip_y(y)}.png')
-            out_cur.execute('INSERT INTO tiles VALUES (?, ?, ?, ?)', [z, x, y, _r.content])
-    if verbose: print('Done')
+            response = requests.get(f'https://tiles.leisure.maps.osinfra.net/{container}/1_25k/{z}/{x}/{flip_y(y, z)}.png')
+            response.raise_for_status()
+            if not response.content:
+                raise ValueError(f'Empty response for tile {z}/{x}/{y}')
+            # Commit each tile before the next request can fail or be interrupted.
+            with out_db:
+                out_db.execute('INSERT INTO tiles VALUES (?, ?, ?, ?)', (z, x, y, response.content))
+        if verbose: print('Done')
 
-    in_db.commit()
-    in_db.close()
-    out_db.commit()
-    out_db.close()
     if verbose: print('Update completed.')
     return True
 
@@ -316,5 +332,5 @@ if __name__ == '__main__':
     elif ARGS.command == 'dedupe':
         dedupe(ARGS.file1, ARGS.file2, ARGS.verbose)
     elif ARGS.command == 'update':
-        if ARGS.y or input('This scrapes tiles from OS Servers, which is antisocial, slow, and probably prohibited. Are you sure you want to continue? (Y/N): ').strip().upper() == 'Y':
+        if ARGS.yes or input('This scrapes tiles from OS Servers, which is antisocial, slow, and probably prohibited. Are you sure you want to continue? (Y/N): ').strip().upper() == 'Y':
             update(ARGS.file, ARGS.delay, ARGS.container, ARGS.verbose)
